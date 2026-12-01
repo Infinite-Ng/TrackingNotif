@@ -149,34 +149,48 @@ SQL_SERVER_CONN_STRING = (
 # (mapped drive M: is NOT visible in elevated sessions)
 _SRS_MDB_PATH = os.environ.get('SRS_MDB_PATH', r'\\blue\dfs\br\BR_DATA\SPACE\SRS_DB\srs_all.mdb')
 
-# Resolution classification rules (frequencies in MHz)
-# Each resolution has ALL applicable frequency bands combined — we do NOT
-# key by emi_rcp (R/E) because the database direction may differ from the
-# earth-station perspective used in the technical specification.
+# Frequencies are in MHz. SNS grp.emi_rcp is from the satellite beam
+# perspective: E = space-to-Earth, R = Earth-to-space (BR IFIC Preface, AP4 B.2).
+# Res156 (Rev.WRC-23): title and Annex, with RR frequency allocations.
+# Res169 (Rev.WRC-23): considering (a), (c) and resolves 1.
+# Res123 (WRC-23): resolves 1 and 4.1–4.3.
 _RES_RULES = {
     'RES156': {
         'classes': {'UF', 'UC'},
         'orbit': 'G',  # ntc_type = 'G' (GSO)
-        'freq_bands': [
-            (19700, 20200),  # Downlink: 19.7-20.2 GHz
-            (29500, 30000),  # Uplink:   29.5-30.0 GHz
-        ],
+        # 'freq_bands': [
+        #     (19700, 20200),  # Downlink: 19.7-20.2 GHz
+        #     (29500, 30000),  # Uplink:   29.5-30.0 GHz
+        # ],
+        'bands_by_direction': {
+            'E': [(19700, 20200)],  # Space-to-Earth downlink
+            'R': [(29500, 30000)],  # Earth-to-Space uplink
+        },
+        
     },
     'RES169': {
         'classes': {'UO', 'US', 'UU'},
         'orbit': 'G',
-        'freq_bands': [
-            (17700, 19700),  # Downlink: 17.7-19.7 GHz
-            (27500, 29500),  # Uplink:   27.5-29.5 GHz
-        ],
+        # 'freq_bands': [
+        #     (17700, 19700),  # Downlink: 17.7-19.7 GHz
+        #     (27500, 29500),  # Uplink:   27.5-29.5 GHz
+        # ],
+        'bands_by_direction': {
+            'E': [(17700, 19700)], 
+            'R': [(27500, 29500)],
+        },
     },
     'RES123': {
         'classes': {'UO', 'US'},
         'orbit': 'N',  # Non-GSO
-        'freq_bands': [
-            (17700, 18600), (18800, 19300), (19700, 20200),  # Downlink
-            (27500, 29100), (29500, 30000),  # Uplink
-        ],
+        # 'freq_bands': [
+        #     (17700, 18600), (18800, 19300), (19700, 20200),  # Downlink
+        #     (27500, 29100), (29500, 30000),  # Uplink
+        # ],
+        'bands_by_direction': {
+            'E': [(17700, 18600), (18800, 19300), (19700, 20200)], 
+            'R': [(27500, 29100), (29500, 30000)],
+        },
     },
 }
 
@@ -189,26 +203,57 @@ def _freq_overlaps_any(freq_min, freq_max, bands):
     return False
 
 
-def _classify_single(e_srvcls, freq_min, freq_max, ntc_type):
-    """Classify a single group/beam record into applicable resolutions.
+# def _classify_single(e_srvcls, freq_min, freq_max, ntc_type):
+#     """Classify a single group/beam record into applicable resolutions.
 
-    Returns a dict like {'RES156': True, 'RES169': False, 'RES123': False}.
-    Frequency bands are checked without regard to emi_rcp direction.
-    """
-    result = {'RES156': False, 'RES169': False, 'RES123': False}
-    if e_srvcls is None or freq_min is None or freq_max is None:
-        return result
-    e_srvcls = str(e_srvcls).strip().upper()
-    if ntc_type:
-        ntc_type = str(ntc_type).strip().upper()
+#     Returns a dict like {'RES156': True, 'RES169': False, 'RES123': False}.
+#     Frequency bands are checked without regard to emi_rcp direction.
+#     """
+#     result = {'RES156': False, 'RES169': False, 'RES123': False}
+#     if e_srvcls is None or freq_min is None or freq_max is None:
+#         return result
+#     e_srvcls = str(e_srvcls).strip().upper()
+#     if ntc_type:
+#         ntc_type = str(ntc_type).strip().upper()
+
+#     for res_key, rule in _RES_RULES.items():
+#         if e_srvcls not in rule['classes']:
+#             continue
+#         if ntc_type != rule['orbit']:
+#             continue
+#         if _freq_overlaps_any(freq_min, freq_max, rule['freq_bands']):
+#             result[res_key] = True
+#     return result
+
+# helper function
+def _matching_esim_bands(rule, freq_min, freq_max, emi_rcp):
+    if freq_min is None or freq_max is None:
+        return []
+
+    direction = str(emi_rcp or '').strip().upper()
+    bands = rule['bands_by_direction'].get(direction, ())
+
+    # Preserve the existing inclusive overlap rule.
+    return [
+        (lo, hi) for lo, hi in bands
+        if freq_min <= hi and freq_max >= lo
+    ]
+
+
+def _classify_single(e_srvcls, freq_min, freq_max, ntc_type, emi_rcp):
+    """Classify a group by station class, orbit, and direction-specific bands."""
+    result = dict.fromkeys(_RES_RULES, False)
+    stn_cls = str(e_srvcls or '').strip().upper()
+    orbit = str(ntc_type or '').strip().upper()
 
     for res_key, rule in _RES_RULES.items():
-        if e_srvcls not in rule['classes']:
+        if stn_cls not in rule['classes'] or orbit != rule['orbit']:
             continue
-        if ntc_type != rule['orbit']:
-            continue
-        if _freq_overlaps_any(freq_min, freq_max, rule['freq_bands']):
-            result[res_key] = True
+
+        result[res_key] = bool(
+            _matching_esim_bands(rule, freq_min, freq_max, emi_rcp)
+        )
+
     return result
 
 
@@ -370,16 +415,22 @@ def fetch_esim_resolutions():
     try:
         cursor = conn.cursor()
         cursor.execute(f"""
-            SELECT DISTINCT e.stn_cls, g.ntc_id, g.freq_min, g.freq_max, n.ntc_type
+            SELECT DISTINCT e.stn_cls, g.ntc_id, g.freq_min, g.freq_max, n.ntc_type, g.emi_rcp
             FROM dbo.e_srvcls e
             INNER JOIN dbo.grp g ON e.grp_id = g.grp_id
             INNER JOIN dbo.notice n ON n.ntc_id = g.ntc_id
             WHERE e.stn_cls IN {_ESIM_CLASSES_SQL}
         """)
         rows = cursor.fetchall()
-        for stn_cls, ntc_id, freq_min, freq_max, ntc_type in rows:
+        # for stn_cls, ntc_id, freq_min, freq_max, ntc_type in rows:
+        #     flags = result.setdefault(str(ntc_id), {k: False for k in _ESIM_KEYS})
+        #     for res_key, hit in _classify_single(stn_cls, freq_min, freq_max, ntc_type).items():
+        #         flags[res_key] = flags[res_key] or hit
+        for stn_cls, ntc_id, freq_min, freq_max, ntc_type, emi_rcp in rows:
             flags = result.setdefault(str(ntc_id), {k: False for k in _ESIM_KEYS})
-            for res_key, hit in _classify_single(stn_cls, freq_min, freq_max, ntc_type).items():
+            for res_key, hit in _classify_single(
+                stn_cls, freq_min, freq_max, ntc_type, emi_rcp
+            ).items():
                 flags[res_key] = flags[res_key] or hit
         logger.info(f"ESIM classification: {len(rows)} ESIM group rows, {len(result)} notices"
                     + ''.join(f" {k}={sum(1 for v in result.values() if v[k])}" for k in _ESIM_KEYS))
@@ -403,15 +454,24 @@ def fetch_esim_groups(ntc_id, conn):
     groups = {}
     for grp_id, beam, emi_rcp, freq_min, freq_max, stn_cls, ntc_type in cursor.fetchall():
         stn_cls = _clean(stn_cls)
-        for res_key, hit in _classify_single(stn_cls, freq_min, freq_max, ntc_type).items():
+        # direction of links is
+        for res_key, hit in _classify_single(stn_cls, freq_min, freq_max, ntc_type, emi_rcp).items():
             if not hit:
                 continue
             g = groups.setdefault((res_key, grp_id), {
                 'grp_id': grp_id, 'beam_name': _clean(beam), 'emi_rcp': _clean(emi_rcp),
                 'freq_min': freq_min, 'freq_max': freq_max, 'stn_cls': [],
-                'bands': [f'{lo / 1000:.2f}-{hi / 1000:.2f} GHz'
-                          for lo, hi in _RES_RULES[res_key]['freq_bands']
-                          if freq_min <= hi and freq_max >= lo]})
+                # 'bands': [f'{lo / 1000:.2f}-{hi / 1000:.2f} GHz'
+                #           for lo, hi in _RES_RULES[res_key]['freq_bands']
+                #           if freq_min <= hi and freq_max >= lo]
+                'bands': [
+                        f'{lo / 1000:.2f}-{hi / 1000:.2f} GHz'
+                        for lo, hi in _matching_esim_bands(
+                            _RES_RULES[res_key], freq_min, freq_max, emi_rcp
+                        )
+                    ],
+                }
+            )
             if stn_cls not in g['stn_cls']:
                 g['stn_cls'].append(stn_cls)
     for (res_key, _), g in sorted(groups.items(), key=lambda kv: kv[0][1]):
